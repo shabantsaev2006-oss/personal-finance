@@ -1,0 +1,1806 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Учёт личных финансов с ИИ-чатом</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <style>
+    body {
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+    }
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    ::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #cbd5e1;
+      border-radius: 9999px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: #94a3b8;
+    }
+  </style>
+</head>
+<body class="bg-slate-100 text-slate-900 min-h-screen antialiased selection:bg-indigo-100 selection:text-indigo-900">
+  <div id="app"></div>
+
+  <!-- Контейнер для всплывающих уведомлений -->
+  <div id="toast-container" class="fixed bottom-4 right-4 z-50 flex flex-col gap-2 max-w-sm w-full pointer-events-none px-4 sm:px-0"></div>
+
+  <script>
+    // =========================================================================
+    // 1. КОНФИГУРАЦИЯ SUPABASE И КОНСТАНТЫ ПРИЛОЖЕНИЯ
+    // =========================================================================
+    const SUPABASE_URL = 'https://cycbozlfhskapkytikrg.supabase.co';
+    const SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_yjZ5e_cqIG6VUAPJRiG8nA_UC3Rl52W';
+    const CHAT_TABLE = 'chat_message';
+
+    const supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY);
+
+    const DEFAULT_CATEGORIES = [
+      { id: 'cat-food', name: 'Продукты и супермаркеты', type: 'expense', color: '#f97316' },
+      { id: 'cat-cafe', name: 'Кафе и рестораны', type: 'expense', color: '#ec4899' },
+      { id: 'cat-home', name: 'Жилье и КУ', type: 'expense', color: '#8b5cf6' },
+      { id: 'cat-transport', name: 'Транспорт и такси', type: 'expense', color: '#3b82f6' },
+      { id: 'cat-health', name: 'Здоровье и аптеки', type: 'expense', color: '#ef4444' },
+      { id: 'cat-fun', name: 'Развлечения и отдых', type: 'expense', color: '#14b8a6' },
+      { id: 'cat-shopping', name: 'Покупки и одежда', type: 'expense', color: '#eab308' },
+      { id: 'cat-subs', name: 'Подписки и связь', type: 'expense', color: '#6366f1' },
+      { id: 'cat-salary', name: 'Зарплата', type: 'income', color: '#10b981' },
+      { id: 'cat-other-inc', name: 'Прочие поступления', type: 'income', color: '#059669' },
+      { id: 'cat-transfer', name: 'Перевод между кошельками', type: 'transfer', color: '#64748b' },
+      { id: 'cat-debt', name: 'Долг / Возврат', type: 'debt', color: '#d97706' }
+    ];
+
+    let state = {
+      sessionUser: null,
+      loading: true,
+      authBusy: false,
+      authMode: 'login', // 'login' | 'register'
+      authError: null,
+      authInfo: null,
+      modal: null, // 'wallet' | 'category' | 'transaction' | null
+      workspace: createEmptyWorkspaceData('Пользователь')
+    };
+
+    // =========================================================================
+    // 2. УТИЛИТЫ (ДАТЫ, ФОРМАТИРОВАНИЕ, TOAST)
+    // =========================================================================
+
+    function getTodayIso() {
+      const d = new Date();
+      const y = d.getFullYear();
+      const m = String(d.getMonth() + 1).padStart(2, '0');
+      const day = String(d.getDate()).padStart(2, '0');
+      return `${y}-${m}-${day}`;
+    }
+
+    function getOffsetDateIso(offsetDays) {
+      const d = new Date();
+      d.setDate(d.getDate() + offsetDays);
+      const y = d.getFullYear();
+      const m = String(d.getMonth() + 1).padStart(2, '0');
+      const day = String(d.getDate()).padStart(2, '0');
+      return `${y}-${m}-${day}`;
+    }
+
+    function formatDateRu(isoDate) {
+      if (!isoDate) return '';
+      const parts = isoDate.split('-');
+      if (parts.length !== 3) return isoDate;
+      const months = ['янв', 'фев', 'мар', 'апр', 'мая', 'июн', 'июл', 'авг', 'сен', 'окт', 'ноя', 'дек'];
+      const day = parseInt(parts[2], 10);
+      const monthIdx = parseInt(parts[1], 10) - 1;
+      return `${day} ${months[monthIdx] || parts[1]} ${parts[0]}`;
+    }
+
+    function formatMonthLabel(ym) {
+      if (!ym) return '';
+      const parts = ym.split('-');
+      if (parts.length !== 2) return ym;
+      const months = ['Январь', 'Февраль', 'Март', 'Апрель', 'Май', 'Июнь', 'Июль', 'Август', 'Сентябрь', 'Октябрь', 'Ноябрь', 'Декабрь'];
+      const monthIdx = parseInt(parts[1], 10) - 1;
+      return `${months[monthIdx] || parts[1]} ${parts[0]}`;
+    }
+
+    function formatMoney(amount, currency = 'RUB', withSign = false) {
+      const num = Number(amount || 0);
+      const absStr = Math.abs(num).toLocaleString('ru-RU', {
+        minimumFractionDigits: num % 1 !== 0 ? 2 : 0,
+        maximumFractionDigits: 2
+      });
+      const symbol = currency === 'USD' ? '$' : '₽';
+      if (withSign) {
+        const sign = num > 0 ? '+' : num < 0 ? '−' : '';
+        return `${sign}${absStr} ${symbol}`;
+      }
+      return `${num < 0 ? '−' : ''}${absStr} ${symbol}`;
+    }
+
+    function escapeHtml(str) {
+      if (str === null || str === undefined) return '';
+      return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function showToast(message, type = 'info') {
+      const container = document.getElementById('toast-container');
+      if (!container) return;
+      const toast = document.createElement('div');
+      const colors = {
+        success: 'bg-emerald-600 text-white',
+        error: 'bg-rose-600 text-white',
+        info: 'bg-slate-900 text-white'
+      };
+      toast.className = `${colors[type] || colors.info} px-4 py-3 rounded-2xl shadow-lg text-xs sm:text-sm font-medium pointer-events-auto transition-all duration-300 transform translate-y-2 opacity-0`;
+      toast.textContent = message;
+      container.appendChild(toast);
+
+      requestAnimationFrame(() => {
+        toast.classList.remove('translate-y-2', 'opacity-0');
+      });
+
+      setTimeout(() => {
+        toast.classList.add('opacity-0', 'translate-y-2');
+        setTimeout(() => toast.remove(), 300);
+      }, 3200);
+    }
+
+    function getUserDisplayName(user) {
+      if (!user) return 'Пользователь';
+      return (
+        user.user_metadata?.full_name ||
+        user.user_metadata?.name ||
+        (user.email ? user.email.split('@')[0] : 'Пользователь')
+      );
+    }
+
+    function buildWelcomeMessage(userName) {
+      return {
+        id: 'msg-welcome',
+        sender: 'ai',
+        text: `Привет, ${userName}! У вас чистый старт (0 кошельков) и готовый набор категорий. Сначала создайте свой первый кошелёк, а потом записывайте траты, доходы и долги прямо сюда — например: «Кофе 350» или «Дал в долг 5000».`
+      };
+    }
+
+    function createEmptyWorkspaceData(userName) {
+      return {
+        wallets: [],
+        categories: JSON.parse(JSON.stringify(DEFAULT_CATEGORIES)),
+        transactions: [],
+        activeTab: 'overview',
+        analyticsMonth: 'all',
+        filters: {
+          month: 'all',
+          type: 'all',
+          walletId: 'all',
+          categoryId: 'all'
+        },
+        chatMessages: [buildWelcomeMessage(userName)]
+      };
+    }
+
+    // =========================================================================
+    // 3. ОБЛАЧНОЕ ХРАНИЛИЩЕ SUPABASE (WALLETS, CATEGORIES, TRANSACTIONS, CHAT)
+    // =========================================================================
+
+    function mapWalletFromDb(row) {
+      return {
+        id: row.id,
+        name: row.name,
+        currency: row.currency || 'RUB',
+        initialBalance: Number(row.initial_balance || 0),
+        note: row.note || ''
+      };
+    }
+
+    function mapCategoryFromDb(row) {
+      return {
+        id: row.id,
+        name: row.name,
+        type: row.type,
+        color: row.color || '#6366f1'
+      };
+    }
+
+    function mapTransactionFromDb(row) {
+      return {
+        id: row.id,
+        type: row.type,
+        amount: Number(row.amount || 0),
+        currency: row.currency || 'RUB',
+        date: row.date,
+        walletId: row.wallet_id,
+        toWalletId: row.to_wallet_id || null,
+        debtDirection: row.debt_direction || null,
+        categoryId: row.category_id || null,
+        title: row.title
+      };
+    }
+
+    function mapChatFromDb(row) {
+      return {
+        id: row.id,
+        sender: row.sender,
+        text: row.text,
+        txId: row.tx_id || null,
+        undone: Boolean(row.undone)
+      };
+    }
+
+    async function loadUserWorkspaceFromSupabase(user) {
+      if (!user) return;
+      state.loading = true;
+      render();
+
+      const userName = getUserDisplayName(user);
+      const ws = createEmptyWorkspaceData(userName);
+
+      try {
+        const [walletsRes, catsRes, txsRes, msgsRes] = await Promise.all([
+          supabaseClient.from('wallets').select('*').eq('user_id', user.id).order('created_at', { ascending: true }),
+          supabaseClient.from('categories').select('*').eq('user_id', user.id).order('created_at', { ascending: true }),
+          supabaseClient.from('transactions').select('*').eq('user_id', user.id).order('date', { ascending: false }).order('created_at', { ascending: false }),
+          supabaseClient.from(CHAT_TABLE).select('*').eq('user_id', user.id).order('created_at', { ascending: true })
+        ]);
+
+        if (walletsRes.error) throw walletsRes.error;
+        if (catsRes.error) throw catsRes.error;
+        if (txsRes.error) throw txsRes.error;
+        if (msgsRes.error) throw msgsRes.error;
+
+        ws.wallets = (walletsRes.data || []).map(mapWalletFromDb);
+
+        if (!catsRes.data || catsRes.data.length === 0) {
+          const uniqueStamp = Date.now();
+          const rowsToInsert = DEFAULT_CATEGORIES.map((c, idx) => ({
+            id: `${c.id}-${uniqueStamp}-${idx}`,
+            user_id: user.id,
+            name: c.name,
+            type: c.type,
+            color: c.color
+          }));
+          const { error: seedError } = await supabaseClient.from('categories').insert(rowsToInsert);
+          if (seedError) {
+            console.warn('Не удалось предзаполнить категории в базе:', seedError.message);
+            ws.categories = JSON.parse(JSON.stringify(DEFAULT_CATEGORIES));
+          } else {
+            ws.categories = rowsToInsert.map(mapCategoryFromDb);
+          }
+        } else {
+          ws.categories = catsRes.data.map(mapCategoryFromDb);
+        }
+
+        ws.transactions = (txsRes.data || []).map(mapTransactionFromDb);
+
+        if (!msgsRes.data || msgsRes.data.length === 0) {
+          const welcome = buildWelcomeMessage(userName);
+          ws.chatMessages = [welcome];
+          const { error: welcomeError } = await supabaseClient.from(CHAT_TABLE).insert({
+            id: `${welcome.id}-${Date.now()}`,
+            user_id: user.id,
+            sender: welcome.sender,
+            text: welcome.text,
+            tx_id: null,
+            undone: false
+          });
+          if (welcomeError) {
+            console.warn('Не удалось сохранить приветственное сообщение в базе:', welcomeError.message);
+          }
+        } else {
+          ws.chatMessages = msgsRes.data.map(mapChatFromDb);
+        }
+
+        state.workspace = ws;
+      } catch (err) {
+        console.error('Ошибка загрузки данных из Supabase:', err);
+        showToast('Ошибка загрузки данных из облака: ' + (err.message || 'проверьте таблицу и RLS'), 'error');
+        state.workspace = ws;
+      } finally {
+        state.loading = false;
+        render();
+      }
+    }
+
+    // =========================================================================
+    // 4. ГЕТТЕРЫ ТЕКУЩЕГО ПОЛЬЗОВАТЕЛЯ И РАСЧЁТ БАЛАНСОВ
+    // =========================================================================
+
+    function getCurrentUser() {
+      return state.sessionUser;
+    }
+
+    function getCurrentWorkspace() {
+      return state.workspace;
+    }
+
+    function getWalletById(walletId) {
+      const ws = getCurrentWorkspace();
+      if (!ws) return null;
+      return ws.wallets.find(w => w.id === walletId) || null;
+    }
+
+    function getCategoryById(categoryId) {
+      const ws = getCurrentWorkspace();
+      if (!ws) return null;
+      return ws.categories.find(c => c.id === categoryId) || null;
+    }
+
+    function computeWalletsWithBalance(ws) {
+      return ws.wallets.map(wallet => {
+        let balance = Number(wallet.initialBalance || 0);
+        ws.transactions.forEach(tx => {
+          const amt = Number(tx.amount || 0);
+          if (tx.type === 'expense' && tx.walletId === wallet.id) {
+            balance -= amt;
+          } else if (tx.type === 'income' && tx.walletId === wallet.id) {
+            balance += amt;
+          } else if (tx.type === 'transfer') {
+            if (tx.walletId === wallet.id) balance -= amt;
+            if (tx.toWalletId === wallet.id) balance += amt;
+          } else if (tx.type === 'debt' && tx.walletId === wallet.id) {
+            if (tx.debtDirection === 'borrowed') {
+              balance += amt;
+            } else {
+              balance -= amt;
+            }
+          }
+        });
+        return {
+          ...wallet,
+          currentBalance: balance
+        };
+      });
+    }
+
+    // =========================================================================
+    // 5. АВТОРИЗАЦИЯ И РЕГИСТРАЦИЯ (EMAIL + GOOGLE ЧЕРЕЗ SUPABASE)
+    // =========================================================================
+
+    function switchAuthMode(mode) {
+      state.authMode = mode;
+      state.authError = null;
+      state.authInfo = null;
+      render();
+    }
+
+    async function handleAuthSubmit(event) {
+      event.preventDefault();
+      if (state.authBusy) return;
+
+      const form = event.target;
+      const email = (form.email.value || '').trim().toLowerCase();
+      const password = (form.password.value || '').trim();
+
+      if (!email || !password) {
+        state.authError = 'Заполните email и пароль.';
+        render();
+        return;
+      }
+
+      state.authBusy = true;
+      state.authError = null;
+      state.authInfo = null;
+      render();
+
+      try {
+        if (state.authMode === 'register') {
+          const name = (form.name ? form.name.value : '').trim() || email.split('@')[0];
+          const { data, error } = await supabaseClient.auth.signUp({
+            email,
+            password,
+            options: {
+              data: { full_name: name, name }
+            }
+          });
+          if (error) throw error;
+
+          if (data?.session?.user) {
+            state.sessionUser = data.session.user;
+            showToast('Аккаунт создан! Создайте первый кошелёк.', 'success');
+            await loadUserWorkspaceFromSupabase(data.session.user);
+          } else {
+            state.authInfo = 'Письмо для подтверждения отправлено на ваш email. Подтвердите почту и войдите в аккаунт.';
+          }
+        } else {
+          const { data, error } = await supabaseClient.auth.signInWithPassword({
+            email,
+            password
+          });
+          if (error) throw error;
+
+          if (data?.user) {
+            state.sessionUser = data.user;
+            showToast(`С возвращением, ${getUserDisplayName(data.user)}!`, 'success');
+            await loadUserWorkspaceFromSupabase(data.user);
+          }
+        }
+      } catch (err) {
+        const msg = err?.message || 'Ошибка авторизации';
+        if (msg.toLowerCase().includes('invalid login credentials')) {
+          state.authError = 'Неверный email или пароль. Если вы впервые здесь — перейдите во вкладку «Регистрация».';
+        } else {
+          state.authError = msg;
+        }
+      } finally {
+        state.authBusy = false;
+        render();
+      }
+    }
+
+    async function loginWithGoogle() {
+      if (state.authBusy) return;
+      state.authBusy = true;
+      state.authError = null;
+      state.authInfo = null;
+      render();
+
+      try {
+        const redirectTo = window.location.origin + window.location.pathname;
+        const { error } = await supabaseClient.auth.signInWithOAuth({
+          provider: 'google',
+          options: { redirectTo }
+        });
+        if (error) throw error;
+      } catch (err) {
+        state.authError = 'Ошибка входа через Google: ' + (err.message || 'проверьте настройки провайдера Google в Supabase');
+        state.authBusy = false;
+        render();
+      }
+    }
+
+    async function logoutUser() {
+      try {
+        await supabaseClient.auth.signOut();
+      } catch (e) {
+        console.error('Ошибка выхода:', e);
+      }
+      state.sessionUser = null;
+      state.modal = null;
+      state.workspace = createEmptyWorkspaceData('Пользователь');
+      render();
+    }
+
+    // =========================================================================
+    // 6. УПРАВЛЕНИЕ ВКЛАДКАМИ, ФИЛЬТРАМИ И МОДАЛЬНЫМИ ОКНАМИ
+    // =========================================================================
+
+    function setActiveTab(tab) {
+      const ws = getCurrentWorkspace();
+      if (!ws) return;
+      ws.activeTab = tab;
+      render();
+    }
+
+    function setAnalyticsMonth(ym) {
+      const ws = getCurrentWorkspace();
+      if (!ws) return;
+      ws.analyticsMonth = ym;
+      render();
+    }
+
+    function updateFilter(key, value) {
+      const ws = getCurrentWorkspace();
+      if (!ws) return;
+      ws.filters[key] = value;
+      render();
+    }
+
+    function resetFilters() {
+      const ws = getCurrentWorkspace();
+      if (!ws) return;
+      ws.filters = { month: 'all', type: 'all', walletId: 'all', categoryId: 'all' };
+      render();
+    }
+
+    function openModal(modalType) {
+      const ws = getCurrentWorkspace();
+      if (!ws) return;
+      if (modalType === 'transaction' && ws.wallets.length === 0) {
+        showToast('Сначала создайте хотя бы один кошелёк!', 'info');
+        state.modal = 'wallet';
+        render();
+        return;
+      }
+      state.modal = modalType;
+      render();
+    }
+
+    function closeModal() {
+      state.modal = null;
+      render();
+    }
+
+    function onTxTypeChange(selectEl) {
+      const ws = getCurrentWorkspace();
+      if (!ws) return;
+      const type = selectEl.value;
+      const debtGroup = document.getElementById('modal-debt-dir-group');
+      const toWalletGroup = document.getElementById('modal-to-wallet-group');
+      const catSelect = document.getElementById('modal-category-select');
+
+      if (debtGroup) debtGroup.classList.toggle('hidden', type !== 'debt');
+      if (toWalletGroup) toWalletGroup.classList.toggle('hidden', type !== 'transfer');
+
+      if (catSelect) {
+        const filteredCats = ws.categories.filter(c => c.type === type);
+        const list = filteredCats.length > 0 ? filteredCats : ws.categories;
+        catSelect.innerHTML = list.map(c => `<option value="${c.id}">${escapeHtml(c.name)}</option>`).join('');
+      }
+    }
+
+    // =========================================================================
+    // 7. СОЗДАНИЕ КОШЕЛЬКА, КАТЕГОРИИ И ОПЕРАЦИИ В SUPABASE
+    // =========================================================================
+
+    async function handleCreateWallet(event) {
+      event.preventDefault();
+      const user = getCurrentUser();
+      const ws = getCurrentWorkspace();
+      if (!user || !ws) return;
+
+      const form = event.target;
+      const name = (form.name.value || '').trim();
+      const currency = form.currency.value || 'RUB';
+      const initialBalance = parseFloat(form.initialBalance.value) || 0;
+      const note = (form.note.value || '').trim();
+
+      if (!name) return;
+
+      const newWallet = {
+        id: 'w-' + Date.now(),
+        name,
+        currency,
+        initialBalance,
+        note
+      };
+
+      try {
+        const { error } = await supabaseClient.from('wallets').insert({
+          id: newWallet.id,
+          user_id: user.id,
+          name: newWallet.name,
+          currency: newWallet.currency,
+          initial_balance: newWallet.initialBalance,
+          note: newWallet.note
+        });
+
+        if (error) throw error;
+
+        ws.wallets.push(newWallet);
+        state.modal = null;
+        showToast(`Кошелёк «${name}» создан`, 'success');
+        render();
+      } catch (err) {
+        showToast('Не удалось сохранить кошелёк: ' + (err.message || 'ошибка Supabase'), 'error');
+      }
+    }
+
+    async function handleCreateCategory(event) {
+      event.preventDefault();
+      const user = getCurrentUser();
+      const ws = getCurrentWorkspace();
+      if (!user || !ws) return;
+
+      const form = event.target;
+      const name = (form.name.value || '').trim();
+      const type = form.type.value || 'expense';
+      const color = form.color.value || '#6366f1';
+
+      if (!name) return;
+
+      const newCat = {
+        id: 'cat-' + Date.now(),
+        name,
+        type,
+        color
+      };
+
+      try {
+        const { error } = await supabaseClient.from('categories').insert({
+          id: newCat.id,
+          user_id: user.id,
+          name: newCat.name,
+          type: newCat.type,
+          color: newCat.color
+        });
+
+        if (error) throw error;
+
+        ws.categories.push(newCat);
+        state.modal = null;
+        showToast(`Категория «${name}» добавлена`, 'success');
+        render();
+      } catch (err) {
+        showToast('Не удалось добавить категорию: ' + (err.message || 'ошибка Supabase'), 'error');
+      }
+    }
+
+    async function handleCreateTransaction(event) {
+      event.preventDefault();
+      const user = getCurrentUser();
+      const ws = getCurrentWorkspace();
+      if (!user || !ws) return;
+
+      const form = event.target;
+      const type = form.type.value;
+      const amount = parseFloat(form.amount.value);
+      const date = form.date.value || getTodayIso();
+      const walletId = form.walletId.value;
+      const toWalletId = type === 'transfer' ? form.toWalletId.value : null;
+      const debtDirection = type === 'debt' ? form.debtDirection.value : null;
+      const categoryId = form.categoryId.value;
+      let title = (form.title.value || '').trim();
+
+      if (!amount || amount <= 0) {
+        showToast('Укажите корректную сумму больше нуля', 'error');
+        return;
+      }
+
+      if (type === 'transfer' && walletId === toWalletId) {
+        showToast('Выберите другой кошелёк для перевода', 'error');
+        return;
+      }
+
+      const wallet = getWalletById(walletId);
+      const cat = getCategoryById(categoryId);
+      if (!title) {
+        if (type === 'debt') {
+          title = debtDirection === 'borrowed' ? 'Взял в долг' : 'Дал в долг';
+        } else {
+          title = cat ? cat.name : 'Операция';
+        }
+      }
+
+      const newTx = {
+        id: 'tx-' + Date.now(),
+        type,
+        amount,
+        currency: wallet ? wallet.currency : 'RUB',
+        date,
+        walletId,
+        toWalletId,
+        debtDirection,
+        categoryId,
+        title
+      };
+
+      try {
+        const { error } = await supabaseClient.from('transactions').insert({
+          id: newTx.id,
+          user_id: user.id,
+          type: newTx.type,
+          amount: newTx.amount,
+          currency: newTx.currency,
+          date: newTx.date,
+          wallet_id: newTx.walletId,
+          to_wallet_id: newTx.toWalletId,
+          debt_direction: newTx.debtDirection,
+          category_id: newTx.categoryId,
+          title: newTx.title
+        });
+
+        if (error) throw error;
+
+        ws.transactions.unshift(newTx);
+        ws.transactions.sort((a, b) => b.date.localeCompare(a.date));
+        state.modal = null;
+        showToast('Операция сохранена', 'success');
+        render();
+      } catch (err) {
+        showToast('Не удалось сохранить операцию: ' + (err.message || 'ошибка Supabase'), 'error');
+      }
+    }
+
+    // =========================================================================
+    // 8. ЛОГИКА ИИ-ЧАТА (ПАРСИНГ ФРАЗ И ОТМЕНА ЗАПИСИ В SUPABASE)
+    // =========================================================================
+
+    async function handleChatSubmit(event) {
+      event.preventDefault();
+      const input = document.getElementById('ai-chat-input');
+      if (!input) return;
+      const text = input.value.trim();
+      if (!text) return;
+
+      const user = getCurrentUser();
+      const ws = getCurrentWorkspace();
+      if (!user || !ws) return;
+
+      const userMsg = {
+        id: 'msg-u-' + Date.now(),
+        sender: 'user',
+        text
+      };
+
+      try {
+        const { error: userMsgError } = await supabaseClient.from(CHAT_TABLE).insert({
+          id: userMsg.id,
+          user_id: user.id,
+          sender: userMsg.sender,
+          text: userMsg.text,
+          tx_id: null,
+          undone: false
+        });
+        if (userMsgError) throw userMsgError;
+
+        ws.chatMessages.push(userMsg);
+        input.value = '';
+
+        await processAiMessage(user, ws, text);
+        render();
+
+        const chatBox = document.getElementById('chat-messages-box');
+        if (chatBox) chatBox.scrollTop = chatBox.scrollHeight;
+      } catch (err) {
+        showToast('Не удалось отправить сообщение в базу: ' + (err.message || 'ошибка Supabase'), 'error');
+      }
+    }
+
+    async function appendAiMessage(user, ws, aiMsg) {
+      const { error } = await supabaseClient.from(CHAT_TABLE).insert({
+        id: aiMsg.id,
+        user_id: user.id,
+        sender: aiMsg.sender,
+        text: aiMsg.text,
+        tx_id: aiMsg.txId || null,
+        undone: Boolean(aiMsg.undone)
+      });
+      if (error) {
+        showToast('Не удалось сохранить ответ ИИ в базу: ' + error.message, 'error');
+        return;
+      }
+      ws.chatMessages.push(aiMsg);
+    }
+
+    async function processAiMessage(user, ws, rawText) {
+      const lower = rawText.toLowerCase();
+
+      // 1. Создание новой категории командой
+      const createCatMatch = rawText.match(/(?:создай|добавь)\s+категори[юя]\s+[«"]?([^»"]+)[»"]?/i);
+      if (createCatMatch) {
+        const catName = createCatMatch[1].trim();
+        const isInc = /доход|поступлен|зарплат/i.test(lower);
+        const newCat = {
+          id: 'cat-' + Date.now(),
+          name: catName.charAt(0).toUpperCase() + catName.slice(1),
+          type: isInc ? 'income' : 'expense',
+          color: isInc ? '#10b981' : '#6366f1'
+        };
+        const { error: catError } = await supabaseClient.from('categories').insert({
+          id: newCat.id,
+          user_id: user.id,
+          name: newCat.name,
+          type: newCat.type,
+          color: newCat.color
+        });
+        if (catError) {
+          showToast('Не удалось создать категорию в базе: ' + catError.message, 'error');
+          return;
+        }
+        ws.categories.push(newCat);
+        await appendAiMessage(user, ws, {
+          id: 'msg-ai-' + (Date.now() + 1),
+          sender: 'ai',
+          text: `Готово! Добавил новую категорию «${newCat.name}» (${isInc ? 'поступление' : 'расход'}).`
+        });
+        return;
+      }
+
+      // Проверка наличия кошельков
+      if (ws.wallets.length === 0) {
+        await appendAiMessage(user, ws, {
+          id: 'msg-ai-' + (Date.now() + 1),
+          sender: 'ai',
+          text: 'У вас пока нет ни одного кошелька. Нажмите «+ Кошелёк» сверху, чтобы создать первый счёт, и я сразу начну записывать ваши операции!'
+        });
+        return;
+      }
+
+      // Поиск суммы в тексте
+      const numMatch = rawText.match(/(\d+(?:[.,]\d+)?)/);
+      if (!numMatch) {
+        await appendAiMessage(user, ws, {
+          id: 'msg-ai-' + (Date.now() + 1),
+          sender: 'ai',
+          text: 'Не увидел сумму в сообщении. Напишите, например: «Такси 450», «Зарплата 80000» или «Дал в долг 3000».'
+        });
+        return;
+      }
+
+      const amount = parseFloat(numMatch[1].replace(',', '.'));
+      const cleanTitle = rawText.replace(numMatch[0], '').replace(/\s+/g, ' ').trim();
+
+      // Определение кошелька по упоминанию названия
+      let targetWallet = ws.wallets[0];
+      for (const w of ws.wallets) {
+        if (lower.includes(w.name.toLowerCase())) {
+          targetWallet = w;
+          break;
+        }
+      }
+
+      // Определение типа операции
+      let type = 'expense';
+      let debtDirection = null;
+      if (/взял\s+в\s+долг|занял\s+у/i.test(lower)) {
+        type = 'debt';
+        debtDirection = 'borrowed';
+      } else if (/дал\s+в\s+долг|одолжил/i.test(lower)) {
+        type = 'debt';
+        debtDirection = 'lent';
+      } else if (/зарплат|доход|поступ|пришл|перевели\s+мне|аванс/i.test(lower)) {
+        type = 'income';
+      }
+
+      // Подбор категории
+      let category = null;
+      if (type === 'debt') {
+        category = ws.categories.find(c => c.type === 'debt') || ws.categories[0];
+      } else if (type === 'income') {
+        category = ws.categories.find(c => c.type === 'income' && lower.includes('зарплат') && c.name.toLowerCase().includes('зарплат'))
+          || ws.categories.find(c => c.type === 'income')
+          || ws.categories[0];
+      } else {
+        const keywordMap = [
+          { keys: ['продукт', 'еда', 'магазин', 'пятерочк', 'магнит', 'хлеб', 'молоко'], catId: 'cat-food' },
+          { keys: ['кофе', 'кафе', 'ресторан', 'обед', 'ужин', 'шаурм', 'пицц'], catId: 'cat-cafe' },
+          { keys: ['такси', 'метро', 'автобус', 'бензин', 'заправк', 'транспорт'], catId: 'cat-transport' },
+          { keys: ['аптек', 'врач', 'лекарств', 'здоров', 'стоматолог'], catId: 'cat-health' },
+          { keys: ['аренд', 'квартир', 'свет', 'интернет', 'жку', 'коммунал'], catId: 'cat-home' },
+          { keys: ['кино', 'развлеч', 'отдых', 'театр', 'бар'], catId: 'cat-fun' },
+          { keys: ['одежд', 'обув', 'покупк', 'вайлдберриз', 'озон'], catId: 'cat-shopping' },
+          { keys: ['подписк', 'связь', 'телефон', 'тариф'], catId: 'cat-subs' }
+        ];
+        for (const item of keywordMap) {
+          if (item.keys.some(k => lower.includes(k))) {
+            category = ws.categories.find(c => c.id === item.catId || c.id.startsWith(item.catId + '-'));
+            if (category) break;
+          }
+        }
+        if (!category) {
+          category = ws.categories.find(c => c.type === 'expense') || ws.categories[0];
+        }
+      }
+
+      const txId = 'tx-' + Date.now();
+      const title = cleanTitle
+        ? cleanTitle.charAt(0).toUpperCase() + cleanTitle.slice(1)
+        : (type === 'debt' ? (debtDirection === 'borrowed' ? 'Взял в долг' : 'Дал в долг') : category.name);
+
+      const newTx = {
+        id: txId,
+        type,
+        amount,
+        currency: targetWallet.currency,
+        date: getTodayIso(),
+        walletId: targetWallet.id,
+        toWalletId: null,
+        debtDirection,
+        categoryId: category.id,
+        title
+      };
+
+      const { error } = await supabaseClient.from('transactions').insert({
+        id: newTx.id,
+        user_id: user.id,
+        type: newTx.type,
+        amount: newTx.amount,
+        currency: newTx.currency,
+        date: newTx.date,
+        wallet_id: newTx.walletId,
+        to_wallet_id: newTx.toWalletId,
+        debt_direction: newTx.debtDirection,
+        category_id: newTx.categoryId,
+        title: newTx.title
+      });
+
+      if (error) {
+        showToast('Не удалось записать операцию в базу: ' + error.message, 'error');
+        return;
+      }
+
+      ws.transactions.unshift(newTx);
+
+      const typeLabel = type === 'income'
+        ? 'Поступление'
+        : type === 'debt'
+          ? (debtDirection === 'borrowed' ? 'Долг (взял)' : 'Долг (дал)')
+          : 'Расход';
+
+      await appendAiMessage(user, ws, {
+        id: 'msg-ai-' + (Date.now() + 1),
+        sender: 'ai',
+        txId,
+        undone: false,
+        text: `Записал: ${typeLabel} «${title}» на сумму ${formatMoney(amount, targetWallet.currency)} (${category.name}, кошелёк «${targetWallet.name}»).`
+      });
+    }
+
+    async function undoChatTransaction(msgId, txId) {
+      const user = getCurrentUser();
+      const ws = getCurrentWorkspace();
+      if (!user || !ws) return;
+
+      try {
+        const { error: delError } = await supabaseClient.from('transactions').delete().eq('id', txId).eq('user_id', user.id);
+        if (delError) throw delError;
+
+        const { error: updError } = await supabaseClient.from(CHAT_TABLE).update({ undone: true }).eq('id', msgId).eq('user_id', user.id);
+        if (updError) throw updError;
+
+        ws.transactions = ws.transactions.filter(t => t.id !== txId);
+        const msg = ws.chatMessages.find(m => m.id === msgId);
+        if (msg) msg.undone = true;
+
+        showToast('Запись отменена', 'info');
+        render();
+      } catch (err) {
+        showToast('Не удалось отменить запись в базе: ' + (err.message || 'ошибка Supabase'), 'error');
+      }
+    }
+
+    // =========================================================================
+    // 9. РЕНДЕР ЭКРАНА ВХОДА И РЕГИСТРАЦИИ
+    // =========================================================================
+
+    function renderAuthScreen() {
+      const isReg = state.authMode === 'register';
+      return `
+        <div class="min-h-screen flex items-center justify-center p-4 bg-gradient-to-br from-slate-100 via-indigo-50/40 to-slate-200">
+          <div class="max-w-md w-full bg-white rounded-3xl p-6 sm:p-8 shadow-xl border border-slate-200/80">
+            <div class="flex items-center gap-3 mb-6">
+              <div class="w-11 h-11 rounded-2xl bg-indigo-600 text-white flex items-center justify-center font-extrabold text-xl shadow-sm">
+                ₽
+              </div>
+              <div>
+                <h1 class="text-lg font-extrabold text-slate-900">Личные финансы + ИИ</h1>
+                <p class="text-xs text-slate-500">Облачный учёт кошельков, трат и долгов</p>
+              </div>
+            </div>
+
+            <!-- Переключатель Вход / Регистрация -->
+            <div class="grid grid-cols-2 gap-1.5 p-1 rounded-2xl bg-slate-100 mb-5">
+              <button type="button" onclick="switchAuthMode('login')" class="py-2 rounded-xl text-xs sm:text-sm font-semibold transition ${!isReg ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'}">
+                Вход
+              </button>
+              <button type="button" onclick="switchAuthMode('register')" class="py-2 rounded-xl text-xs sm:text-sm font-semibold transition ${isReg ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'}">
+                Регистрация
+              </button>
+            </div>
+
+            ${state.authError ? `
+              <div class="mb-4 p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-700 font-medium">
+                ${escapeHtml(state.authError)}
+              </div>
+            ` : ''}
+
+            ${state.authInfo ? `
+              <div class="mb-4 p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 font-medium">
+                ${escapeHtml(state.authInfo)}
+              </div>
+            ` : ''}
+
+            <form onsubmit="handleAuthSubmit(event)" class="space-y-3.5">
+              ${isReg ? `
+                <div>
+                  <label class="block text-xs font-semibold text-slate-700 mb-1">Ваше имя</label>
+                  <input type="text" name="name" placeholder="Например: Алексей" class="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm focus:outline-none focus:border-indigo-500" required />
+                </div>
+              ` : ''}
+
+              <div>
+                <label class="block text-xs font-semibold text-slate-700 mb-1">Email</label>
+                <input type="email" name="email" placeholder="name@example.com" class="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm focus:outline-none focus:border-indigo-500" required />
+              </div>
+
+              <div>
+                <label class="block text-xs font-semibold text-slate-700 mb-1">Пароль</label>
+                <input type="password" name="password" placeholder="Минимум 6 символов" class="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm focus:outline-none focus:border-indigo-500" required />
+              </div>
+
+              <button type="submit" ${state.authBusy ? 'disabled' : ''} class="w-full py-2.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-sm font-semibold shadow-sm transition">
+                ${state.authBusy ? 'Подождите...' : (isReg ? 'Создать аккаунт' : 'Войти в кабинет')}
+              </button>
+            </form>
+
+            <div class="relative my-4">
+              <div class="absolute inset-0 flex items-center">
+                <div class="w-full border-t border-slate-200"></div>
+              </div>
+              <div class="relative flex justify-center text-[11px] uppercase">
+                <span class="bg-white px-2.5 text-slate-400 font-medium">или быстрый вход</span>
+              </div>
+            </div>
+
+            <button type="button" onclick="loginWithGoogle()" ${state.authBusy ? 'disabled' : ''} class="w-full py-2.5 px-4 rounded-xl bg-white hover:bg-slate-50 disabled:opacity-60 border border-slate-300 text-slate-800 text-sm font-semibold transition flex items-center justify-center gap-2.5 shadow-2xs">
+              <svg class="w-4 h-4" viewBox="0 0 24 24" aria-hidden="true">
+                <path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17z"/>
+                <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24z"/>
+                <path fill="#FBBC05" d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14z"/>
+                <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96z"/>
+              </svg>
+              <span>Продолжить с Google</span>
+            </button>
+
+            <div class="mt-5 pt-4 border-t border-slate-100 text-[11px] text-slate-500 space-y-1">
+              <p>• Данные сохраняются в облаке под вашим аккаунтом и доступны с любого устройства.</p>
+              <p>• Чистый старт: 0 кошельков (создаёте сами) и готовые базовые категории.</p>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    // =========================================================================
+    // 10. РЕНДЕР ВКЛАДОК РАБОЧЕГО ПРОСТРАНСТВА
+    // =========================================================================
+
+    function renderOverviewTab(ws, walletsWithBal) {
+      const availableMonths = Array.from(new Set(ws.transactions.map(t => t.date.slice(0, 7)))).sort().reverse();
+
+      const filtered = ws.transactions.filter(tx => {
+        if (ws.filters.month !== 'all' && !tx.date.startsWith(ws.filters.month)) return false;
+        if (ws.filters.type !== 'all' && tx.type !== ws.filters.type) return false;
+        if (ws.filters.walletId !== 'all' && tx.walletId !== ws.filters.walletId && tx.toWalletId !== ws.filters.walletId) return false;
+        if (ws.filters.categoryId !== 'all' && tx.categoryId !== ws.filters.categoryId) return false;
+        return true;
+      });
+
+      const groupedByDate = {};
+      filtered.forEach(tx => {
+        if (!groupedByDate[tx.date]) groupedByDate[tx.date] = [];
+        groupedByDate[tx.date].push(tx);
+      });
+      const sortedDays = Object.keys(groupedByDate).sort().reverse();
+
+      return `
+        <!-- Панель фильтров -->
+        <div class="bg-white rounded-2xl p-4 border border-slate-200/80 shadow-2xs flex flex-wrap items-center justify-between gap-2.5">
+          <div class="flex flex-wrap items-center gap-2">
+            <select onchange="updateFilter('month', this.value)" class="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700">
+              <option value="all" ${ws.filters.month === 'all' ? 'selected' : ''}>Все месяцы</option>
+              ${availableMonths.map(m => `<option value="${m}" ${ws.filters.month === m ? 'selected' : ''}>${formatMonthLabel(m)}</option>`).join('')}
+            </select>
+
+            <select onchange="updateFilter('type', this.value)" class="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700">
+              <option value="all" ${ws.filters.type === 'all' ? 'selected' : ''}>Все типы (4)</option>
+              <option value="expense" ${ws.filters.type === 'expense' ? 'selected' : ''}>Расходы</option>
+              <option value="income" ${ws.filters.type === 'income' ? 'selected' : ''}>Поступления</option>
+              <option value="transfer" ${ws.filters.type === 'transfer' ? 'selected' : ''}>Переводы</option>
+              <option value="debt" ${ws.filters.type === 'debt' ? 'selected' : ''}>Долги</option>
+            </select>
+
+            <select onchange="updateFilter('walletId', this.value)" class="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700">
+              <option value="all" ${ws.filters.walletId === 'all' ? 'selected' : ''}>Все кошельки</option>
+              ${ws.wallets.map(w => `<option value="${w.id}" ${ws.filters.walletId === w.id ? 'selected' : ''}>${escapeHtml(w.name)}</option>`).join('')}
+            </select>
+
+            <select onchange="updateFilter('categoryId', this.value)" class="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700">
+              <option value="all" ${ws.filters.categoryId === 'all' ? 'selected' : ''}>Все категории</option>
+              ${ws.categories.map(c => `<option value="${c.id}" ${ws.filters.categoryId === c.id ? 'selected' : ''}>${escapeHtml(c.name)}</option>`).join('')}
+            </select>
+          </div>
+
+          ${(ws.filters.month !== 'all' || ws.filters.type !== 'all' || ws.filters.walletId !== 'all' || ws.filters.categoryId !== 'all') ? `
+            <button type="button" onclick="resetFilters()" class="text-xs font-semibold text-indigo-600 hover:text-indigo-800 px-2 py-1">
+              Сбросить фильтры
+            </button>
+          ` : ''}
+        </div>
+
+        ${sortedDays.length === 0 ? `
+          <div class="bg-white rounded-2xl p-8 border border-slate-200/80 text-center space-y-3">
+            <div class="w-12 h-12 rounded-2xl bg-slate-100 text-slate-500 flex items-center justify-center mx-auto text-xl">
+              📋
+            </div>
+            <h3 class="text-sm sm:text-base font-bold text-slate-900">Операций пока нет</h3>
+            <p class="text-xs text-slate-500 max-w-md mx-auto">
+              ${ws.wallets.length === 0
+                ? 'Сначала создайте свой первый кошелёк, а затем добавляйте расходы, поступления, переводы или долги.'
+                : 'Нажмите «+ Операция» сверху или напишите расход прямо в ИИ-чат справа.'}
+            </p>
+            <div class="pt-1">
+              ${ws.wallets.length === 0
+                ? `<button type="button" onclick="openModal('wallet')" class="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold">+ Создать первый кошелёк</button>`
+                : `<button type="button" onclick="openModal('transaction')" class="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold">+ Добавить операцию</button>`
+              }
+            </div>
+          </div>
+        ` : `
+          <div class="space-y-3">
+            ${sortedDays.map(day => {
+              const dayTx = groupedByDate[day];
+              const dayIncomeRub = dayTx
+                .filter(t => t.currency === 'RUB' && (t.type === 'income' || (t.type === 'debt' && t.debtDirection === 'borrowed')))
+                .reduce((s, t) => s + Number(t.amount || 0), 0);
+              const dayExpenseRub = dayTx
+                .filter(t => t.currency === 'RUB' && (t.type === 'expense' || (t.type === 'debt' && t.debtDirection !== 'borrowed')))
+                .reduce((s, t) => s + Number(t.amount || 0), 0);
+
+              return `
+                <div class="bg-white rounded-2xl border border-slate-200/80 shadow-2xs overflow-hidden">
+                  <div class="px-4 py-2.5 bg-slate-50/90 border-b border-slate-200/70 flex flex-wrap items-center justify-between gap-2">
+                    <div class="flex items-center gap-2">
+                      <span class="text-xs sm:text-sm font-bold text-slate-800">${formatDateRu(day)}</span>
+                      ${day === getTodayIso()
+                        ? `<span class="px-1.5 py-0.5 rounded-md text-[10px] font-semibold bg-indigo-100 text-indigo-700">Сегодня</span>`
+                        : day === getOffsetDateIso(-1)
+                          ? `<span class="px-1.5 py-0.5 rounded-md text-[10px] font-semibold bg-slate-200 text-slate-700">Вчера</span>`
+                          : ''}
+                      <span class="text-xs text-slate-400">(${dayTx.length})</span>
+                    </div>
+                    <div class="flex items-center gap-3 text-xs font-semibold">
+                      ${dayIncomeRub > 0 ? `<span class="text-emerald-600">+${formatMoney(dayIncomeRub, 'RUB')}</span>` : ''}
+                      ${dayExpenseRub > 0 ? `<span class="text-rose-600">−${formatMoney(dayExpenseRub, 'RUB')}</span>` : ''}
+                    </div>
+                  </div>
+                  <div class="divide-y divide-slate-100">
+                    ${dayTx.map(tx => {
+                      const cat = getCategoryById(tx.categoryId);
+                      const wallet = getWalletById(tx.walletId);
+                      const toWallet = tx.toWalletId ? getWalletById(tx.toWalletId) : null;
+                      const isPositive = tx.type === 'income' || (tx.type === 'debt' && tx.debtDirection === 'borrowed');
+                      const debtBadge = tx.type === 'debt'
+                        ? (tx.debtDirection === 'borrowed' ? 'Взял в долг' : 'Дал в долг')
+                        : null;
+                      return `
+                        <div class="px-4 py-3 flex items-center justify-between gap-3 hover:bg-slate-50/60 transition">
+                          <div class="flex items-start gap-3 min-w-0">
+                            <span class="mt-1.5 w-2.5 h-2.5 rounded-full shrink-0" style="background-color: ${cat ? cat.color : '#64748b'}"></span>
+                            <div class="min-w-0">
+                              <div class="flex items-center gap-2">
+                                <span class="text-sm font-semibold text-slate-900 truncate">${escapeHtml(tx.title)}</span>
+                                ${debtBadge ? `<span class="px-1.5 py-0.5 rounded-md text-[10px] font-semibold bg-amber-100 text-amber-800 shrink-0">${debtBadge}</span>` : ''}
+                              </div>
+                              <div class="flex flex-wrap items-center gap-1.5 mt-1 text-xs text-slate-500">
+                                <span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-medium text-[11px]">${formatDateRu(tx.date)}</span>
+                                <span>•</span>
+                                <span class="font-medium text-slate-700">${escapeHtml(cat ? cat.name : 'Категория')}</span>
+                                <span>•</span>
+                                <span>${escapeHtml(wallet ? wallet.name : '')}${toWallet ? ` → ${escapeHtml(toWallet.name)}` : ''}</span>
+                              </div>
+                            </div>
+                          </div>
+                          <div class="text-sm font-bold shrink-0 ${isPositive ? 'text-emerald-600' : tx.type === 'transfer' ? 'text-slate-700' : 'text-rose-600'}">
+                            ${isPositive ? '+' : tx.type === 'transfer' ? '⇄ ' : '−'}${formatMoney(tx.amount, tx.currency)}
+                          </div>
+                        </div>
+                      `;
+                    }).join('')}
+                  </div>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        `}
+      `;
+    }
+
+    function renderAnalyticsTab(ws) {
+      const availableMonths = Array.from(new Set(ws.transactions.map(t => t.date.slice(0, 7)))).sort().reverse();
+      const selectedMonth = (ws.analyticsMonth && (ws.analyticsMonth === 'all' || availableMonths.includes(ws.analyticsMonth)))
+        ? ws.analyticsMonth
+        : 'all';
+
+      const monthlyRows = availableMonths.map(ym => {
+        const monthTx = ws.transactions.filter(t => t.date.startsWith(ym) && t.currency === 'RUB');
+        const income = monthTx.filter(t => t.type === 'income').reduce((s, t) => s + Number(t.amount || 0), 0);
+        const expense = monthTx.filter(t => t.type === 'expense').reduce((s, t) => s + Number(t.amount || 0), 0);
+        const debtLent = monthTx.filter(t => t.type === 'debt' && t.debtDirection !== 'borrowed').reduce((s, t) => s + Number(t.amount || 0), 0);
+        const debtBorrowed = monthTx.filter(t => t.type === 'debt' && t.debtDirection === 'borrowed').reduce((s, t) => s + Number(t.amount || 0), 0);
+        const net = (income + debtBorrowed) - (expense + debtLent);
+        return {
+          ym,
+          count: monthTx.length,
+          income,
+          expense,
+          debtNet: debtBorrowed - debtLent,
+          net
+        };
+      });
+
+      const scopedTransactions = selectedMonth === 'all'
+        ? ws.transactions
+        : ws.transactions.filter(t => t.date.startsWith(selectedMonth));
+
+      const expenseStats = ws.categories.filter(c => c.type === 'expense').map(cat => ({
+        ...cat,
+        total: scopedTransactions.filter(t => t.type === 'expense' && t.categoryId === cat.id && t.currency === 'RUB').reduce((s, t) => s + Number(t.amount || 0), 0)
+      })).sort((a, b) => b.total - a.total);
+      const totalExpRub = expenseStats.reduce((s, c) => s + c.total, 0);
+
+      const incomeStats = ws.categories.filter(c => c.type === 'income').map(cat => ({
+        ...cat,
+        total: scopedTransactions.filter(t => t.type === 'income' && t.categoryId === cat.id && t.currency === 'RUB').reduce((s, t) => s + Number(t.amount || 0), 0)
+      })).sort((a, b) => b.total - a.total);
+      const totalIncRub = incomeStats.reduce((s, c) => s + c.total, 0);
+
+      const periodLabel = selectedMonth === 'all' ? 'за всё время' : `за ${formatMonthLabel(selectedMonth).toLowerCase()}`;
+
+      return `
+        <!-- Сводка по каждому месяцу -->
+        <div class="bg-white rounded-2xl p-5 border border-slate-200/80 shadow-2xs space-y-4">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 class="text-base font-bold text-slate-900">Итоги по каждому месяцу (₽)</h2>
+              <p class="text-xs text-slate-500">Нажмите на строку месяца, чтобы посмотреть детализацию категорий за этот период</p>
+            </div>
+            <select onchange="setAnalyticsMonth(this.value)" class="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-semibold text-slate-700">
+              <option value="all" ${selectedMonth === 'all' ? 'selected' : ''}>Все месяцы</option>
+              ${availableMonths.map(m => `<option value="${m}" ${selectedMonth === m ? 'selected' : ''}>${formatMonthLabel(m)}</option>`).join('')}
+            </select>
+          </div>
+
+          ${monthlyRows.length === 0 ? `
+            <div class="rounded-xl border border-dashed border-slate-300 bg-slate-50/70 p-5 text-center text-xs text-slate-500">
+              Пока нет операций для расчёта помесячной статистики. Добавьте первую операцию.
+            </div>
+          ` : `
+            <div class="overflow-x-auto">
+              <table class="w-full text-left border-collapse">
+                <thead>
+                  <tr class="border-b border-slate-200 text-xs font-semibold text-slate-500">
+                    <th class="py-2.5 pr-3">Месяц</th>
+                    <th class="py-2.5 px-2 text-right">Поступления</th>
+                    <th class="py-2.5 px-2 text-right">Расходы</th>
+                    <th class="py-2.5 px-2 text-right">Долги (сальдо)</th>
+                    <th class="py-2.5 pl-2 text-right">Итог месяца</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100 text-xs sm:text-sm">
+                  ${monthlyRows.map(row => {
+                    const isSelected = selectedMonth === row.ym;
+                    return `
+                      <tr onclick="setAnalyticsMonth('${isSelected ? 'all' : row.ym}')" class="cursor-pointer transition ${isSelected ? 'bg-indigo-50/80' : 'hover:bg-slate-50'}">
+                        <td class="py-3 pr-3 font-semibold text-slate-900">
+                          <div class="flex items-center gap-2">
+                            <span>${formatMonthLabel(row.ym)}</span>
+                            <span class="text-[11px] font-normal text-slate-400">(${row.count})</span>
+                          </div>
+                        </td>
+                        <td class="py-3 px-2 text-right font-semibold text-emerald-600">+${formatMoney(row.income, 'RUB')}</td>
+                        <td class="py-3 px-2 text-right font-semibold text-rose-600">−${formatMoney(row.expense, 'RUB')}</td>
+                        <td class="py-3 px-2 text-right font-medium ${row.debtNet > 0 ? 'text-emerald-600' : row.debtNet < 0 ? 'text-amber-700' : 'text-slate-400'}">
+                          ${row.debtNet === 0 ? '0 ₽' : formatMoney(row.debtNet, 'RUB', true)}
+                        </td>
+                        <td class="py-3 pl-2 text-right font-extrabold ${row.net >= 0 ? 'text-emerald-700' : 'text-rose-700'}">
+                          ${formatMoney(row.net, 'RUB', true)}
+                        </td>
+                      </tr>
+                    `;
+                  }).join('')}
+                </tbody>
+              </table>
+            </div>
+          `}
+        </div>
+
+        <!-- Структура расходов -->
+        <div class="bg-white rounded-2xl p-5 border border-slate-200/80 shadow-2xs space-y-4">
+          <div class="flex items-center justify-between">
+            <h2 class="text-base font-bold text-slate-900">Структура расходов ${periodLabel} (₽)</h2>
+            <span class="text-base font-extrabold text-rose-600">${formatMoney(totalExpRub, 'RUB')}</span>
+          </div>
+          <div class="space-y-3">
+            ${expenseStats.map(cat => {
+              const pct = totalExpRub > 0 ? (cat.total / totalExpRub) * 100 : 0;
+              return `
+                <div class="space-y-1.5">
+                  <div class="flex items-center justify-between text-xs sm:text-sm">
+                    <div class="flex items-center gap-2 font-medium text-slate-800">
+                      <span class="w-2.5 h-2.5 rounded-full" style="background-color: ${cat.color}"></span>
+                      <span>${escapeHtml(cat.name)}</span>
+                    </div>
+                    <div class="flex items-center gap-2.5">
+                      <span class="text-xs text-slate-500">${pct.toFixed(1)}%</span>
+                      <span class="font-bold text-slate-900 min-w-[76px] text-right">${formatMoney(cat.total, 'RUB')}</span>
+                    </div>
+                  </div>
+                  <div class="w-full h-2 rounded-full bg-slate-100 overflow-hidden">
+                    <div class="h-full rounded-full" style="width: ${pct.toFixed(1)}%; background-color: ${cat.color}"></div>
+                  </div>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        </div>
+
+        <!-- Структура поступлений -->
+        <div class="bg-white rounded-2xl p-5 border border-slate-200/80 shadow-2xs space-y-4">
+          <div class="flex items-center justify-between">
+            <h2 class="text-base font-bold text-slate-900">Структура поступлений ${periodLabel} (₽)</h2>
+            <span class="text-base font-extrabold text-emerald-600">${formatMoney(totalIncRub, 'RUB')}</span>
+          </div>
+          <div class="space-y-3">
+            ${incomeStats.map(cat => {
+              const pct = totalIncRub > 0 ? (cat.total / totalIncRub) * 100 : 0;
+              return `
+                <div class="space-y-1.5">
+                  <div class="flex items-center justify-between text-xs sm:text-sm">
+                    <div class="flex items-center gap-2 font-medium text-slate-800">
+                      <span class="w-2.5 h-2.5 rounded-full" style="background-color: ${cat.color}"></span>
+                      <span>${escapeHtml(cat.name)}</span>
+                    </div>
+                    <div class="flex items-center gap-2.5">
+                      <span class="text-xs text-slate-500">${pct.toFixed(1)}%</span>
+                      <span class="font-bold text-emerald-700 min-w-[76px] text-right">${formatMoney(cat.total, 'RUB')}</span>
+                    </div>
+                  </div>
+                  <div class="w-full h-2 rounded-full bg-slate-100 overflow-hidden">
+                    <div class="h-full rounded-full" style="width: ${pct.toFixed(1)}%; background-color: ${cat.color}"></div>
+                  </div>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        </div>
+      `;
+    }
+
+    function renderWalletsAndCategoriesTab(ws, walletsWithBal) {
+      return `
+        <!-- Кошельки -->
+        <div class="bg-white rounded-2xl p-5 border border-slate-200/80 shadow-2xs space-y-4">
+          <div class="flex items-center justify-between">
+            <div>
+              <h2 class="text-base font-bold text-slate-900">Мои кошельки (${walletsWithBal.length})</h2>
+              <p class="text-xs text-slate-500">Создавайте любые счета и конверты под свои цели</p>
+            </div>
+            <button type="button" onclick="openModal('wallet')" class="px-3 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold">
+              + Кошелёк
+            </button>
+          </div>
+
+          ${walletsWithBal.length === 0 ? `
+            <div class="rounded-xl border border-dashed border-slate-300 bg-slate-50 p-5 text-center text-xs text-slate-500">
+              Кошельков пока нет. Нажмите «+ Кошелёк», чтобы создать первый счёт.
+            </div>
+          ` : `
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              ${walletsWithBal.map(w => `
+                <div class="p-4 rounded-2xl border border-slate-200 bg-slate-50/60 flex items-center justify-between">
+                  <div>
+                    <div class="text-sm font-bold text-slate-900">${escapeHtml(w.name)}</div>
+                    <div class="text-xs text-slate-500 mt-0.5">${w.note ? escapeHtml(w.note) : `Валюта: ${w.currency}`}</div>
+                  </div>
+                  <div class="text-right">
+                    <div class="text-base font-extrabold text-slate-900">${formatMoney(w.currentBalance, w.currency)}</div>
+                    <div class="text-[11px] text-slate-400">Старт: ${formatMoney(w.initialBalance, w.currency)}</div>
+                  </div>
+                </div>
+              `).join('')}
+            </div>
+          `}
+        </div>
+
+        <!-- Категории -->
+        <div class="bg-white rounded-2xl p-5 border border-slate-200/80 shadow-2xs space-y-4">
+          <div class="flex items-center justify-between">
+            <div>
+              <h2 class="text-base font-bold text-slate-900">Категории учёта (${ws.categories.length})</h2>
+              <p class="text-xs text-slate-500">Готовый набор категорий + ваши собственные</p>
+            </div>
+            <button type="button" onclick="openModal('category')" class="px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold">
+              + Категория
+            </button>
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            ${ws.categories.map(cat => {
+              const badgeMap = {
+                expense: { label: 'Расход', cls: 'bg-rose-50 text-rose-700' },
+                income: { label: 'Поступление', cls: 'bg-emerald-50 text-emerald-700' },
+                transfer: { label: 'Перевод', cls: 'bg-slate-100 text-slate-700' },
+                debt: { label: 'Долг', cls: 'bg-amber-50 text-amber-800' }
+              };
+              const badge = badgeMap[cat.type] || badgeMap.expense;
+              return `
+                <div class="px-3.5 py-2.5 rounded-xl border border-slate-200/80 flex items-center justify-between">
+                  <div class="flex items-center gap-2.5 min-w-0">
+                    <span class="w-3 h-3 rounded-full shrink-0" style="background-color: ${cat.color}"></span>
+                    <span class="text-xs sm:text-sm font-medium text-slate-800 truncate">${escapeHtml(cat.name)}</span>
+                  </div>
+                  <span class="px-2 py-0.5 rounded-md text-[10px] font-semibold shrink-0 ${badge.cls}">${badge.label}</span>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        </div>
+      `;
+    }
+
+    // =========================================================================
+    // 11. РЕНДЕР МОДАЛЬНЫХ ОКОН
+    // =========================================================================
+
+    function renderModal(ws) {
+      if (!state.modal) return '';
+
+      if (state.modal === 'wallet') {
+        return `
+          <div class="fixed inset-0 z-40 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+            <div class="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-slate-200">
+              <div class="flex items-center justify-between mb-4">
+                <h3 class="text-base font-extrabold text-slate-900">Новый кошелёк</h3>
+                <button type="button" onclick="closeModal()" class="w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center text-sm font-bold">✕</button>
+              </div>
+              <form onsubmit="handleCreateWallet(event)" class="space-y-3.5">
+                <div>
+                  <label class="block text-xs font-semibold text-slate-700 mb-1">Название кошелька</label>
+                  <input type="text" name="name" placeholder="Например: Основная карта, Наличные, Подушка" class="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm focus:outline-none focus:border-indigo-500" required />
+                </div>
+                <div class="grid grid-cols-2 gap-3">
+                  <div>
+                    <label class="block text-xs font-semibold text-slate-700 mb-1">Валюта</label>
+                    <select name="currency" class="w-full rounded-xl border border-slate-200 px-3 py-2.5 text-sm bg-white">
+                      <option value="RUB">RUB (₽)</option>
+                      <option value="USD">USD ($)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="block text-xs font-semibold text-slate-700 mb-1">Начальный остаток</label>
+                    <input type="number" step="0.01" name="initialBalance" value="0" class="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm" />
+                  </div>
+                </div>
+                <div>
+                  <label class="block text-xs font-semibold text-slate-700 mb-1">Заметка (необязательно)</label>
+                  <input type="text" name="note" placeholder="На повседневные траты" class="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm" />
+                </div>
+                <div class="flex justify-end gap-2 pt-2">
+                  <button type="button" onclick="closeModal()" class="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-semibold text-slate-700">Отмена</button>
+                  <button type="submit" class="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-xs font-semibold text-white">Создать кошелёк</button>
+                </div>
+              </form>
+            </div>
+          </div>
+        `;
+      }
+
+      if (state.modal === 'category') {
+        return `
+          <div class="fixed inset-0 z-40 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+            <div class="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-slate-200">
+              <div class="flex items-center justify-between mb-4">
+                <h3 class="text-base font-extrabold text-slate-900">Новая категория</h3>
+                <button type="button" onclick="closeModal()" class="w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center text-sm font-bold">✕</button>
+              </div>
+              <form onsubmit="handleCreateCategory(event)" class="space-y-3.5">
+                <div>
+                  <label class="block text-xs font-semibold text-slate-700 mb-1">Название категории</label>
+                  <input type="text" name="name" placeholder="Например: Спорт, Подарки, Фриланс" class="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm focus:outline-none focus:border-indigo-500" required />
+                </div>
+                <div class="grid grid-cols-2 gap-3">
+                  <div>
+                    <label class="block text-xs font-semibold text-slate-700 mb-1">Тип категории</label>
+                    <select name="type" class="w-full rounded-xl border border-slate-200 px-3 py-2.5 text-sm bg-white">
+                      <option value="expense">Расход</option>
+                      <option value="income">Поступление</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="block text-xs font-semibold text-slate-700 mb-1">Цвет метки</label>
+                    <input type="color" name="color" value="#6366f1" class="w-full h-[42px] rounded-xl border border-slate-200 px-1.5 py-1 bg-white cursor-pointer" />
+                  </div>
+                </div>
+                <div class="flex justify-end gap-2 pt-2">
+                  <button type="button" onclick="closeModal()" class="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-semibold text-slate-700">Отмена</button>
+                  <button type="submit" class="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-xs font-semibold text-white">Добавить</button>
+                </div>
+              </form>
+            </div>
+          </div>
+        `;
+      }
+
+      if (state.modal === 'transaction') {
+        const expenseCats = ws.categories.filter(c => c.type === 'expense');
+        return `
+          <div class="fixed inset-0 z-40 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+            <div class="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-slate-200 max-h-[92vh] overflow-y-auto">
+              <div class="flex items-center justify-between mb-4">
+                <h3 class="text-base font-extrabold text-slate-900">Новая операция</h3>
+                <button type="button" onclick="closeModal()" class="w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center text-sm font-bold">✕</button>
+              </div>
+              <form onsubmit="handleCreateTransaction(event)" class="space-y-3.5">
+                <div>
+                  <label class="block text-xs font-semibold text-slate-700 mb-1">Тип операции</label>
+                  <select name="type" onchange="onTxTypeChange(this)" class="w-full rounded-xl border border-slate-200 px-3 py-2.5 text-sm font-medium bg-white">
+                    <option value="expense">Расход (списание)</option>
+                    <option value="income">Поступление (зачисление)</option>
+                    <option value="transfer">Перевод между кошельками</option>
+                    <option value="debt">Долг (дал / взял в долг)</option>
+                  </select>
+                </div>
+
+                <div id="modal-debt-dir-group" class="hidden">
+                  <label class="block text-xs font-semibold text-slate-700 mb-1">Направление долга</label>
+                  <select name="debtDirection" class="w-full rounded-xl border border-amber-300 bg-amber-50/50 px-3 py-2.5 text-sm font-medium">
+                    <option value="lent">Я дал в долг (уменьшит баланс кошелька)</option>
+                    <option value="borrowed">Я взял в долг (увеличит баланс кошелька)</option>
+                  </select>
+                </div>
+
+                <div class="grid grid-cols-2 gap-3">
+                  <div>
+                    <label class="block text-xs font-semibold text-slate-700 mb-1">Сумма</label>
+                    <input type="number" step="0.01" name="amount" placeholder="1500" class="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm font-bold" required />
+                  </div>
+                  <div>
+                    <label class="block text-xs font-semibold text-slate-700 mb-1">Дата операции</label>
+                    <input type="date" name="date" value="${getTodayIso()}" class="w-full rounded-xl border border-slate-200 px-3 py-2.5 text-sm" required />
+                  </div>
+                </div>
+
+                <div>
+                  <label class="block text-xs font-semibold text-slate-700 mb-1">Кошелёк</label>
+                  <select name="walletId" class="w-full rounded-xl border border-slate-200 px-3 py-2.5 text-sm bg-white">
+                    ${ws.wallets.map(w => `<option value="${w.id}">${escapeHtml(w.name)} (${w.currency})</option>`).join('')}
+                  </select>
+                </div>
+
+                <div id="modal-to-wallet-group" class="hidden">
+                  <label class="block text-xs font-semibold text-slate-700 mb-1">На какой кошелёк перевести</label>
+                  <select name="toWalletId" class="w-full rounded-xl border border-slate-200 px-3 py-2.5 text-sm bg-white">
+                    ${ws.wallets.map((w, idx) => `<option value="${w.id}" ${idx === 1 ? 'selected' : ''}>${escapeHtml(w.name)} (${w.currency})</option>`).join('')}
+                  </select>
+                </div>
+
+                <div>
+                  <label class="block text-xs font-semibold text-slate-700 mb-1">Категория</label>
+                  <select id="modal-category-select" name="categoryId" class="w-full rounded-xl border border-slate-200 px-3 py-2.5 text-sm bg-white">
+                    ${expenseCats.map(c => `<option value="${c.id}">${escapeHtml(c.name)}</option>`).join('')}
+                  </select>
+                </div>
+
+                <div>
+                  <label class="block text-xs font-semibold text-slate-700 mb-1">Описание / комментарий</label>
+                  <input type="text" name="title" placeholder="Например: Продукты у дома или Долг Ивану" class="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm" />
+                </div>
+
+                <div class="flex justify-end gap-2 pt-2">
+                  <button type="button" onclick="closeModal()" class="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-semibold text-slate-700">Отмена</button>
+                  <button type="submit" class="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-xs font-semibold text-white">Сохранить операцию</button>
+                </div>
+              </form>
+            </div>
+          </div>
+        `;
+      }
+
+      return '';
+    }
+
+    // =========================================================================
+    // 12. ГЛАВНЫЙ РЕНДЕР ПРИЛОЖЕНИЯ
+    // =========================================================================
+
+    function render() {
+      const app = document.getElementById('app');
+      if (!app) return;
+
+      if (state.loading) {
+        app.innerHTML = `
+          <div class="min-h-screen flex items-center justify-center p-4 bg-slate-100">
+            <div class="bg-white rounded-2xl px-6 py-5 shadow-sm border border-slate-200 flex items-center gap-3 text-sm font-semibold text-slate-700">
+              <span class="w-2.5 h-2.5 rounded-full bg-indigo-600 animate-ping"></span>
+              <span>Синхронизация с облаком Supabase...</span>
+            </div>
+          </div>
+        `;
+        return;
+      }
+
+      const user = getCurrentUser();
+      if (!user) {
+        app.innerHTML = renderAuthScreen();
+        return;
+      }
+
+      const userName = getUserDisplayName(user);
+      const ws = getCurrentWorkspace();
+      const walletsWithBal = computeWalletsWithBalance(ws);
+      const totalRub = walletsWithBal
+        .filter(w => w.currency === 'RUB')
+        .reduce((s, w) => s + w.currentBalance, 0);
+
+      app.innerHTML = `
+        <div class="min-h-screen flex flex-col">
+          <!-- Верхняя шапка -->
+          <header class="bg-white border-b border-slate-200/80 sticky top-0 z-30">
+            <div class="max-w-7xl mx-auto px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3">
+              <div class="flex items-center gap-3">
+                <div class="w-9 h-9 rounded-xl bg-indigo-600 text-white flex items-center justify-center font-extrabold text-base shadow-xs">
+                  ₽
+                </div>
+                <div>
+                  <div class="flex items-center gap-2">
+                    <span class="text-sm sm:text-base font-extrabold text-slate-900">Личные финансы</span>
+                    <span class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-50 text-emerald-700">Supabase</span>
+                  </div>
+                  <div class="text-xs text-slate-500">
+                    Аккаунт: <span class="font-semibold text-slate-700">${escapeHtml(userName)}</span>
+                    ${walletsWithBal.length > 0 ? ` • Общий баланс: <span class="font-bold text-slate-900">${formatMoney(totalRub, 'RUB')}</span>` : ''}
+                  </div>
+                </div>
+              </div>
+
+              <!-- Кнопки быстрого создания -->
+              <div class="flex flex-wrap items-center gap-2">
+                <button type="button" onclick="openModal('transaction')" class="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold shadow-2xs transition">
+                  + Операция
+                </button>
+                <button type="button" onclick="openModal('wallet')" class="px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition">
+                  + Кошелёк
+                </button>
+                <button type="button" onclick="openModal('category')" class="px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold transition">
+                  + Категория
+                </button>
+                <button type="button" onclick="logoutUser()" class="px-3 py-2 rounded-xl border border-slate-200 hover:bg-rose-50 hover:text-rose-700 hover:border-rose-200 text-slate-600 text-xs font-semibold transition">
+                  Выйти
+                </button>
+              </div>
+            </div>
+          </header>
+
+          <!-- Основной контент: Левая рабочая область + Правый ИИ-чат -->
+          <main class="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-5 grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+            
+            <!-- Левая часть (8 колонок) -->
+            <div class="lg:col-span-8 space-y-5">
+              
+              <!-- Полоса кошельков -->
+              ${walletsWithBal.length === 0 ? `
+                <div class="bg-gradient-to-r from-indigo-600 to-indigo-700 rounded-2xl p-5 text-white shadow-md flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                  <div class="space-y-1">
+                    <h2 class="text-base font-extrabold">Чистый старт: создайте первый кошелёк</h2>
+                    <p class="text-xs text-indigo-100 max-w-lg">
+                      У вас пока 0 кошельков. Создайте первый счёт (например, «Основная карта» или «Наличные»), чтобы начать вести учёт расходов, доходов и долгов.
+                    </p>
+                  </div>
+                  <button type="button" onclick="openModal('wallet')" class="px-4 py-2.5 rounded-xl bg-white text-indigo-700 hover:bg-indigo-50 text-xs font-extrabold shrink-0 shadow-xs">
+                    + Создать кошелёк
+                  </button>
+                </div>
+              ` : `
+                <div class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
+                  ${walletsWithBal.map(w => {
+                    const isFiltered = ws.filters.walletId === w.id;
+                    return `
+                      <div onclick="updateFilter('walletId', '${isFiltered ? 'all' : w.id}')" class="cursor-pointer rounded-2xl p-4 border transition ${isFiltered ? 'bg-indigo-50 border-indigo-400 shadow-xs' : 'bg-white border-slate-200/80 hover:border-slate-300 shadow-2xs'}">
+                        <div class="flex items-center justify-between gap-2">
+                          <span class="text-xs font-semibold text-slate-500 truncate">${escapeHtml(w.name)}</span>
+                          <span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-slate-100 text-slate-600">${w.currency}</span>
+                        </div>
+                        <div class="text-lg font-extrabold text-slate-900 mt-1.5">
+                          ${formatMoney(w.currentBalance, w.currency)}
+                        </div>
+                        ${w.note ? `<div class="text-[11px] text-slate-400 truncate mt-0.5">${escapeHtml(w.note)}</div>` : ''}
+                      </div>
+                    `;
+                  }).join('')}
+                </div>
+              `}
+
+              <!-- Навигация по вкладкам -->
+              <div class="flex flex-wrap gap-1.5 p-1.5 rounded-2xl bg-white border border-slate-200/80 shadow-2xs">
+                <button type="button" onclick="setActiveTab('overview')" class="flex-1 py-2 px-3 rounded-xl text-xs sm:text-sm font-semibold transition ${ws.activeTab === 'overview' ? 'bg-indigo-600 text-white shadow-2xs' : 'text-slate-600 hover:bg-slate-100'}">
+                  Операции по дням
+                </button>
+                <button type="button" onclick="setActiveTab('analytics')" class="flex-1 py-2 px-3 rounded-xl text-xs sm:text-sm font-semibold transition ${ws.activeTab === 'analytics' ? 'bg-indigo-600 text-white shadow-2xs' : 'text-slate-600 hover:bg-slate-100'}">
+                  Структура и аналитика
+                </button>
+                <button type="button" onclick="setActiveTab('wallets')" class="flex-1 py-2 px-3 rounded-xl text-xs sm:text-sm font-semibold transition ${ws.activeTab === 'wallets' ? 'bg-indigo-600 text-white shadow-2xs' : 'text-slate-600 hover:bg-slate-100'}">
+                  Кошельки и категории
+                </button>
+              </div>
+
+              <!-- Содержимое активной вкладки -->
+              ${ws.activeTab === 'overview'
+                ? renderOverviewTab(ws, walletsWithBal)
+                : ws.activeTab === 'analytics'
+                  ? renderAnalyticsTab(ws)
+                  : renderWalletsAndCategoriesTab(ws, walletsWithBal)
+              }
+            </div>
+
+            <!-- Правая часть: Встроенный ИИ-чат (4 колонки) -->
+            <aside class="lg:col-span-4 bg-white rounded-3xl border border-slate-200/80 shadow-2xs flex flex-col h-[540px] lg:sticky lg:top-20 overflow-hidden">
+              <div class="px-4 py-3.5 border-b border-slate-200/80 bg-slate-50/70 flex items-center justify-between">
+                <div class="flex items-center gap-2.5">
+                  <div class="w-8 h-8 rounded-xl bg-indigo-600 text-white flex items-center justify-center text-xs font-extrabold">
+                    ИИ
+                  </div>
+                  <div>
+                    <h2 class="text-xs sm:text-sm font-bold text-slate-900">ИИ-помощник учёта</h2>
+                    <p class="text-[11px] text-slate-500">Запись трат, долгов и категорий фразой</p>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Лента сообщений чата -->
+              <div id="chat-messages-box" class="flex-1 p-4 overflow-y-auto space-y-3 bg-slate-50/30">
+                ${ws.chatMessages.map(msg => {
+                  const isUser = msg.sender === 'user';
+                  return `
+                    <div class="flex flex-col ${isUser ? 'items-end' : 'items-start'}">
+                      <div class="max-w-[88%] rounded-2xl px-3.5 py-2.5 text-xs sm:text-sm leading-relaxed ${isUser ? 'bg-indigo-600 text-white rounded-br-sm' : 'bg-white border border-slate-200 text-slate-800 rounded-bl-sm shadow-2xs'}">
+                        <p>${escapeHtml(msg.text)}</p>
+                        ${msg.txId && !msg.undone ? `
+                          <button type="button" onclick="undoChatTransaction('${msg.id}', '${msg.txId}')" class="mt-2 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 text-[11px] font-semibold transition">
+                            ✕ Отменить запись
+                          </button>
+                        ` : msg.undone ? `
+                          <div class="mt-1.5 text-[11px] font-medium text-slate-400 italic">Запись отменена</div>
+                        ` : ''}
+                      </div>
+                    </div>
+                  `;
+                }).join('')}
+              </div>
+
+              <!-- Поле ввода в чат -->
+              <form onsubmit="handleChatSubmit(event)" class="p-3 border-t border-slate-200/80 bg-white flex items-center gap-2">
+                <input
+                  id="ai-chat-input"
+                  type="text"
+                  placeholder="Например: Кофе 350 или Дал в долг 2000..."
+                  class="flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs sm:text-sm focus:outline-none focus:border-indigo-500 focus:bg-white"
+                />
+                <button type="submit" class="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs sm:text-sm font-semibold shrink-0 transition">
+                  →
+                </button>
+              </form>
+            </aside>
+
+          </main>
+        </div>
+
+        ${renderModal(ws)}
+      `;
+    }
+
+    // =========================================================================
+    // 13. ИНИЦИАЛИЗАЦИЯ ПРИ ЗАГРУЗКЕ СТРАНИЦЫ
+    // =========================================================================
+
+    window.onload = async function () {
+      supabaseClient.auth.onAuthStateChange(async (event, session) => {
+        const nextUser = session?.user || null;
+        const prevId = state.sessionUser?.id || null;
+        const nextId = nextUser?.id || null;
+
+        state.sessionUser = nextUser;
+        if (nextId && nextId !== prevId) {
+          await loadUserWorkspaceFromSupabase(nextUser);
+        } else if (!nextId) {
+          state.loading = false;
+          state.workspace = createEmptyWorkspaceData('Пользователь');
+          render();
+        }
+      });
+
+      const { data } = await supabaseClient.auth.getSession();
+      if (data?.session?.user) {
+        state.sessionUser = data.session.user;
+        await loadUserWorkspaceFromSupabase(data.session.user);
+      } else {
+        state.loading = false;
+        render();
+      }
+    };
+  </script>
+</body>
+</html>
